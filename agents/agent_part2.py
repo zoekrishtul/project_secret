@@ -1,9 +1,3 @@
-# Zoe's Part 2 agent with three changes (everything else is her code):
-#  1. Rival prices are only learned from rounds where the rival had stock (an empty rival posts
-#     junk like 0, which dragged her average down).
-#  2. The rival's expected price is an exponentially weighted average of its last 10 prices
-#     (newer prices count more) instead of a flat average.
-#  3. The price grid is 0..500 in steps of $1 (was $5), so the agent can post e.g. 39 against a rival at 40.
 import random
 import pickle
 import os
@@ -12,7 +6,7 @@ import pandas as pd
 
 
 '''
-This template serves as a starting point for your Part 1 agent.
+This template serves as a starting point for your Part 2 agent.
 '''
 
 
@@ -29,22 +23,19 @@ class Agent(object):
         self.remaining_inventory = params['inventory_limit']
         self.inventory_replenish = params['inventory_replenish']
 
-        self.opponent_number = 1 - agent_number
-        self.opponent_prices = []
-        self.prev_opp_inventory = None
-
         ### useful if you want to use a more complex price prediction model
-        ### do not rename agent_part1.py or the helper_files_here folder
+        ### do not rename agent_part2.py or the helper_files_here folder
         ### complications: pickle works with any machine learning models defined in sklearn, xgboost, etc.
         ### custom classes must also be importable when the saved model is loaded
         ### refer to 'model_training/purchase_model_baseline.ipynb' for a quick tutorial on how to use pickle
-        self.filename = os.path.join(os.path.dirname(__file__), 'helper_files_here', 'xgb_model.pkl')
+        self.filename = os.path.join(os.path.dirname(__file__), 'helper_files_here', 'purchase_model.pkl')
         with open(self.filename, 'rb') as file:
             self.trained_model = pickle.load(file)
-        self.price_grid = np.linspace(0, 500, 501)  # Baseline grid.
+        self.price_grid = np.linspace(0, 500, 101)  # Baseline grid, not a pricing restriction.
 
-        self.V = np.load(os.path.join(os.path.dirname(__file__), "helper_files_here","bellman_values_xgb.npy") ##
-)
+        ### potentially useful for Part 2 -- When competition is between two agents
+        ### and you want to keep track of the opponent's status
+        self.opponent_number = 1 - agent_number  # index for opponent
 
     def _process_last_sale(
             self, 
@@ -59,24 +50,19 @@ class Agent(object):
         '''
         ### keep track of who, if anyone, the customer bought from
         did_customer_buy_from_me = (last_sale[0] == self.this_agent_number)
+        did_customer_buy_from_opponent = (last_sale[0] == self.opponent_number)
 
         ### keep track of the prices that were offered in the last sale
         my_last_prices = last_sale[1][self.this_agent_number]
-        opponent_last_price = last_sale[1][self.opponent_number]
-
-        # only learn from prices the rival posted while it had stock (an empty rival posts junk)
-        if np.isfinite(opponent_last_price) and self.prev_opp_inventory is not None and self.prev_opp_inventory > 0:
-            self.opponent_prices.append(float(opponent_last_price))
-        self.prev_opp_inventory = int(inventories[self.opponent_number])
-
-        if len(self.opponent_prices) > 20:
-            self.opponent_prices.pop(0)
+        opponent_last_prices = last_sale[1][self.opponent_number]
 
         ### keep track of the profit for this agent after the last sale
         my_current_profit = state[self.this_agent_number]
+        opponent_current_profit = state[self.opponent_number]
 
         ### keep track of the inventory levels after the last sale
         self.remaining_inventory = inventories[self.this_agent_number]
+        opponent_inventory = inventories[self.opponent_number]
 
         ### keep track of the time until the next replenishment
         time_until_replenish = time_until_replenish
@@ -99,46 +85,19 @@ class Agent(object):
         The expected output is a single number, indicating the price that you would post for the new buyer.
         '''
 
-        # Get current customer and inventory information
-        buyer, last_sale, state, inventories, time_until_replenish = obs
-        if last_sale is not None:
-            self._process_last_sale(last_sale, state, inventories, time_until_replenish)
+        new_buyer_covariates, last_sale, state, inventories, time_until_replenish = obs
+        self._process_last_sale(last_sale, state, inventories, time_until_replenish)
 
-        s = int(inventories[self.this_agent_number])
-        t = max(1, min(20, int(time_until_replenish)))
-
-        if s <= 0:
-            return 500.0
-
-        # Prepare customer features for every possible price
-        features = pd.DataFrame(
-            np.tile(buyer, (len(self.price_grid), 1)),
-            columns=["Covariate1", "Covariate2", "Covariate3"]
-        )
-
-        features["price_item"] = self.price_grid
-
-        # Predict purchase probabilities using XGBoost
-        probability = self.trained_model.predict_proba(features)[:, 1]
-
-        # Bellman: future value lost when selling one item
-        opportunity_cost = self.V[t-1, s] - self.V[t-1, s-1]
-
-        # Choose the price maximizing adjusted expected revenue
-        score = probability * (self.price_grid - opportunity_cost)
-        best_price = float(self.price_grid[np.argmax(score)])
-
-        opponent_inventory = inventories[self.opponent_number]
-
-        if opponent_inventory > 0 and self.opponent_prices:
-            x = np.asarray(self.opponent_prices[-10:])
-            w = 0.5 ** ((len(x) - 1 - np.arange(len(x))) / 4.0)   # recent prices count more
-            expected_opponent_price = float(np.dot(w / w.sum(), x))
-            competitive_price = expected_opponent_price - 1
-
-            if competitive_price > opportunity_cost:
-                best_price = min(best_price, competitive_price)
-
-        return float(max(0, best_price))
-
-       
+        features = pd.DataFrame(np.tile(new_buyer_covariates, (len(self.price_grid), 1)),
+                                columns=['Covariate1', 'Covariate2', 'Covariate3'])
+        features['price_item'] = self.price_grid
+        # Clip regression predictions; for a classifier, you may need
+        # predict_proba() instead of predict(), using the column for purchase = 1.
+        probability = np.clip(self.trained_model.predict(features), 0, 1)
+        # Naive inventory heuristic: spread expected sales over remaining customers.
+        target_probability = min(1, self.remaining_inventory / max(1, time_until_replenish))
+        eligible = probability <= target_probability
+        if not eligible.any():
+            return float(self.price_grid[-1])
+        score = np.where(eligible, self.price_grid * probability, -np.inf)
+        return float(self.price_grid[np.argmax(score)])
