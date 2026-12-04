@@ -31,7 +31,7 @@ class Agent(object):
         self.filename = os.path.join(os.path.dirname(__file__), 'helper_files_here', 'xgb_model.pkl')
         with open(self.filename, 'rb') as file:
             self.trained_model = pickle.load(file)
-        self.price_grid = np.linspace(0, 500, 101)  # Baseline grid, not a pricing restriction.
+        self.price_grid = np.linspace(0, 500, 501)  # Baseline grid, not a pricing restriction.
         self.V = np.load(os.path.join(os.path.dirname(__file__),"helper_files_here", "bellman_values_xgb.npy")
 )
 
@@ -42,6 +42,7 @@ class Agent(object):
         self.opponent_history = []
         self.last_buyer = None
         self.last_opponent_stocked = False
+        self.last_opponent_reference = None
 
     def _process_last_sale(
             self, 
@@ -99,9 +100,14 @@ class Agent(object):
                 opponent_price = float(last_sale[1][self.opponent_number])
 
                 if np.isfinite(opponent_price):
-                    self.opponent_history.append(
-                        (self.last_buyer.copy(), opponent_price)
-                    )
+                    if self.last_opponent_reference is not None:
+                        self.opponent_history.append(
+                            (
+                                self.last_buyer.copy(),
+                                opponent_price,
+                                self.last_opponent_reference
+                            )
+                        )                    
                     self.opponent_history = self.opponent_history[-200:]
 
             except (TypeError, ValueError, IndexError):
@@ -118,8 +124,7 @@ class Agent(object):
         s = int(inventories[self.this_agent_number])
         t = max(1, min(20, int(time_until_replenish)))
 
-        if s <= 0:
-            return 500.0
+
 
         features = pd.DataFrame(np.tile(buyer, (len(self.price_grid), 1)), columns=["Covariate1", "Covariate2", "Covariate3"])
 
@@ -127,6 +132,32 @@ class Agent(object):
 
         #purchase probabilities from XGBoost
         probability = self.trained_model.predict_proba(features)[:, 1]
+
+
+        # Predict the opponent's Bellman reference price
+        opponent_inventory = int(
+            inventories[self.opponent_number]
+        )
+
+        self.last_opponent_reference = None
+
+        if opponent_inventory > 0:
+
+            opponent_opportunity_cost = (
+                self.V[t-1, opponent_inventory]
+                - self.V[t-1, opponent_inventory-1]
+            )
+
+            opponent_bellman_score = probability * (
+                self.price_grid - opponent_opportunity_cost
+            )
+
+            self.last_opponent_reference = float(
+                self.price_grid[np.argmax(opponent_bellman_score)]
+            )
+
+        if s <= 0:
+            return 500.0
 
         #Bellman inventory opportunity cost
         #original Bellman opportunity cost
@@ -156,12 +187,49 @@ class Agent(object):
         ):
 
             historical_buyers = np.array([
-                x for x, p in self.opponent_history
+                x for x, p, ref in self.opponent_history
             ])
 
             historical_prices = np.array([
-                p for x, p in self.opponent_history
+                p for x, p, ref in self.opponent_history
             ])
+
+            historical_references = np.array([
+                ref for x, p, ref in self.opponent_history
+            ])
+
+            # Learn the relationship between Bellman predictions
+            # and actual opponent prices
+
+            centered_ref = (
+                historical_references
+                - historical_references.mean()
+            )
+
+            centered_prices = (
+                historical_prices
+                - historical_prices.mean()
+            )
+
+            beta = np.mean(
+                centered_ref * centered_prices
+            ) / (
+                np.mean(centered_ref ** 2) + 25.0
+            )
+
+            beta = np.clip(beta, 0.0, 1.5)
+
+            # Adjust historical prices to reflect today's
+            # customer and the opponent's current inventory
+
+            historical_prices = np.maximum(
+                0.0,
+                historical_prices + beta * (
+                    self.last_opponent_reference
+                    - historical_references
+                )
+            )
+
 
             # Standardize covariates for distance comparison
             scale = np.maximum(
@@ -205,7 +273,7 @@ class Agent(object):
         #don't discount more than 15% below the Bellman price
         minimum_price = max(
             opportunity_cost,
-            0.85 * bellman_price
+            0.75 * bellman_price
         )
 
         #competition-adjusted expected revenue
@@ -222,4 +290,14 @@ class Agent(object):
             -np.inf
         )
 
+        # If no candidate has a positive expected
+        # competitive value, avoid pointless discounting
+
+        if (
+            np.max(score) <= 0
+            and bellman_price >= minimum_price
+        ):
+            return float(bellman_price)
+
         return float(self.price_grid[np.argmax(score)])
+
