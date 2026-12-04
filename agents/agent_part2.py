@@ -17,6 +17,16 @@ class Agent(object):
     ENABLE_CALIBRATION = True
     ENABLE_POLICY_LEARNING = True
 
+    # Strategic additions. Disable these five switches to compare against
+    # the previous Ultimate agent; its three original switches are above.
+    ENABLE_STRUCTURAL_MODELS = True
+    ENABLE_INVERSE_BELLMAN = True
+    ENABLE_CHANGE_DETECTION = True
+    ENABLE_STRATEGIC_LOOKAHEAD = True
+    ENABLE_EXPANDED_POLICIES = True
+    INVERSE_ALPHAS = np.array([0., .35, .65, 1., 1.35, 1.75, 2.25])
+    EMA_SPECS = ((4,2.), (10,4.), (20,8.), (30,15.))
+
     def __init__(self, agent_number, params={}):
         self.this_agent_number = agent_number  # index for this agent
         
@@ -46,6 +56,7 @@ class Agent(object):
 
         # Online opponent observations, stored only when the opponent had stock.
         self.opponent_history = []
+        self.own_price_history = []
         self.last_buyer = None
         self.last_opponent_stocked = False
         self.prev = None
@@ -57,12 +68,21 @@ class Agent(object):
         self.cols = ["Covariate1", "Covariate2", "Covariate3", "price_item"]
         self.names = ("slow", "fast", "context", "relative", "bellman_ratio",
                       "bellman_affine", "ridge", "follower", "reactive", "last")
+        if self.ENABLE_STRUCTURAL_MODELS:
+            self.names += ("struct_follower", "struct_adaptive", "struct_ema")
+        if self.ENABLE_INVERSE_BELLMAN:
+            self.names += ("inverse_bellman",)
         self.losses = np.full(len(self.names), 0.25)
         self.model_updates = np.zeros(len(self.names), dtype=int)
         self.expert_weights = np.ones(len(self.names)) / len(self.names)
         self.future = []
         self.competitive_V = None
         self.dp_last_step = -100
+        self.structure = {}
+        self.strategy_weights = {}
+        self.error_level = None
+        self.change_cusum = 0.
+        self.last_change_step = -100
 
         # A light calibration of the pretrained demand model, learned from
         # the purchase/no-purchase outcome at the cheapest stocked offer.
@@ -72,11 +92,14 @@ class Agent(object):
         # Pricing policies use different levels of caution about predicted wins.
         # 1.0 is the actual expected-value objective; other powers are heuristics.
         self.risks = np.array([1.0, 0.8, 1.3])
-        self.policy_values = np.zeros((3, len(self.risks)))
+        self.n_policies = len(self.risks) + (2 if self.ENABLE_EXPANDED_POLICIES else 0)
+        self.policy_values = np.zeros((3, self.n_policies))
         self.policy_counts = np.zeros(3)
         self.diagnostics = {"dp_rebuilds": 0, "forecast_updates": 0,
-                            "calibration_updates": 0, "policy_counts": [0, 0, 0],
-                            "zero_score_fallbacks": 0}
+                            "calibration_updates": 0, "policy_counts": [0] * self.n_policies,
+                            "zero_score_fallbacks": 0, "change_points": 0,
+                            "lookahead_calls": 0, "lookahead_changes": 0,
+                            "inverse_alpha": None, "structural_forecasts": 0}
 
         # Use a single-threaded XGBoost model, as required by the project.
         # The saved training model was fit with n_jobs=1. Fall back to its
@@ -168,12 +191,211 @@ class Agent(object):
         beta = np.dot(w, dr * dp) / (np.dot(w, dr * dr) + 25.0)
         return float(np.clip(beta, 0.0, 1.5))
 
-    def _forecast(self, f, static_price, reference):
+    def _rule_features(self, raw, t, o):
+        """Candidate rival Bellman policies and historical averages, known ex ante."""
+        grid = self.price_grid[::5]
+        cost = max(0., float(self.V[t-1,o]-self.V[t-1,o-1])) if o>0 else 0.
+        refs = grid[np.argmax(raw[None,::5]*(grid[None,:]-self.INVERSE_ALPHAS[:,None]*cost),axis=1)]
+        # A historical undercutter usually averages OUR quotes, not its own.
+        # Fit both possibilities; own quotes with no stock are excluded.
+        ema=[]
+        for p in (np.asarray(self.own_price_history), np.array([r['price'] for r in self.opponent_history])):
+            for window, hl in self.EMA_SPECS:
+                x=p[-window:]
+                ema.append(float(self._normalize(.5**(np.arange(len(x))[::-1]/hl))@x) if len(x) else np.nan)
+        return refs,np.asarray(ema),cost
+
+    def _structural_forecasts(self, experts, refs_now, ema_now, opp_cost):
+        """Learn explicit rival pricing rules; compare ex-ante forecasts online.
+
+        Fitted parameters describe observable behavior, not the opponent's
+        private source code. Preserve uncertainty with empirical residuals.
+        """
+        self.structure={}
+        h=self.opponent_history
+        if len(h)<8:
+            if self.ENABLE_STRUCTURAL_MODELS: experts.extend([experts[7],experts[8],experts[1]])
+            if self.ENABLE_INVERSE_BELLMAN: experts.append(experts[4])
+            return experts
+        p=np.array([r['price'] for r in h]); age=np.array([self.step-r['step'] for r in h]); rec=.5**(age/18.)
+        lag=np.array([r['lag_own'] for r in h]); old=np.array([r['lag_rival'] for r in h]); won=np.array([r['lag_win'] for r in h],bool)
+        if self.ENABLE_STRUCTURAL_MODELS:
+            # Follower: estimate intercept and sensitivity to our last offer.
+            good=np.isfinite(lag)&(lag<500)&(p<=500)
+            if good.sum()>=8 and np.isfinite(self.last_own_price):
+                a,b,w=lag[good],p[good],self._normalize(rec[good]); am,bm=w@a,w@b
+                slope=float(np.clip(np.dot(w,(a-am)*(b-bm))/(np.dot(w,(a-am)**2)+4.),0,1.6))
+                intercept=float(bm-slope*am); err=b-intercept-slope*a
+                self.structure['follower']=(intercept,slope,err,w)
+                experts.append((np.clip(intercept+slope*self.last_own_price+err,0,1000),w))
+            else: experts.append(experts[7])
+            # Adaptive: separate multiplicative reactions after sale and miss.
+            good=np.isfinite(old)&(old>.01)&(old<=500)&(p>.01)&(p<=500)
+            outcomes=[]
+            for outcome in (False,True):
+                use=good&(won==outcome)
+                if use.sum()<4: outcomes.append(None); continue
+                w=self._normalize(rec[use]); ratio=np.clip(np.log(p[use]/old[use]),-2,2)
+                center=float(self._quantile(ratio,w,[.5])[0]); outcomes.append((center,ratio-center,w))
+            if all(v is not None for v in outcomes):
+                self.structure['adaptive']=outcomes
+                if np.isfinite(self.last_rival_price) and self.last_rival_price>.01:
+                    center,err,w=outcomes[int(self.last_winner==self.opponent_number)]
+                    experts.append((np.clip(self.last_rival_price*np.exp(center+err),0,1000),w))
+                else: experts.append(experts[8])
+            else: experts.append(experts[8])
+            # Moving-average undercutter: infer window, discount and whether
+            # a monopoly Bellman reference caps the resulting quote.
+            em=np.array([r['ema'] for r in h]); ref=np.array([r['ref'] for r in h]); costs=np.array([r['opp_cost'] for r in h]); best=None
+            for j in range(2*len(self.EMA_SPECS)):
+                good=np.isfinite(em[:,j])&(p<=500)
+                if good.sum()<8 or not np.isfinite(ema_now[j]): continue
+                a,b,c,r=em[good,j],p[good],costs[good],ref[good]; w=self._normalize(rec[good])
+                offsets=np.unique(np.clip(np.r_[0.,1.,2.,5.,self._quantile(a-b,w,[.5])[0]],-10,30))
+                for offset in offsets:
+                    under=np.maximum(0,a-offset)
+                    for cap in (False,True):
+                        pred=np.where(under>c,np.minimum(r,under),r) if cap else under
+                        err=b-pred; loss=float(w@np.abs(err))
+                        if best is None or loss<best[0]: best=(loss,j,float(offset),cap,err,w)
+            if best is not None:
+                _,j,offset,cap,err,w=best; z=max(0,ema_now[j]-offset)
+                if cap: z=min(refs_now[3],z) if z>opp_cost else refs_now[3]
+                self.structure['ema']=(j,offset,cap,err,w)
+                experts.append((np.clip(z+err,0,1000),w))
+            else: experts.append(experts[1])
+        if self.ENABLE_INVERSE_BELLMAN:
+            # Inverse optimization: estimate alpha in max q(p)*(p-alpha*C).
+            # Regularization favors alpha=1 when inventory effects are weak.
+            candidates=np.array([r['inverse_refs'] for r in h]); good=p<=500; best=None
+            if good.sum()>=12:
+                w=self._normalize(rec[good]); y=p[good]; z=candidates[good]
+                for i,alpha in enumerate(self.INVERSE_ALPHAS):
+                    offset=float(self._quantile(y-z[:,i],w,[.5])[0]); err=y-z[:,i]-offset
+                    loss=float(w@np.abs(err))+.15*abs(alpha-1.)
+                    if best is None or loss<best[0]: best=(loss,i,offset,err,w)
+            if best is not None:
+                _,i,offset,err,w=best; alpha=float(self.INVERSE_ALPHAS[i]); self.structure['inverse']=(alpha,offset)
+                self.diagnostics['inverse_alpha']=alpha
+                experts.append((np.clip(refs_now[i]+offset+err,0,1000),w))
+            else: experts.append(experts[4])
+        self.diagnostics['structural_forecasts']+=1
+        return experts
+
+    def _detect_change(self, loss):
+        """Cumulative surprise detector: shorten memory after sustained errors."""
+        if not self.ENABLE_CHANGE_DETECTION: return
+        if self.error_level is None: self.error_level=float(loss); return
+        baseline=self.error_level; self.error_level=.98*baseline+.02*loss
+        self.change_cusum=max(0.,.94*self.change_cusum+min(loss,2.)-baseline-.10)
+        if self.step>=35 and self.step-self.last_change_step>=40 and self.change_cusum>2.2:
+            self._reset_regime(24)
+
+    def _reset_regime(self, keep):
+        self.opponent_history=self.opponent_history[-keep:]
+        self.losses=.45*self.losses+.55*np.mean(self.losses)
+        self.model_updates=np.minimum(self.model_updates,12)
+        self.policy_values*=.35; self.policy_counts=np.minimum(self.policy_counts,10)
+        self.change_cusum=0.; self.last_change_step=self.step; self.competitive_V=None
+        self.diagnostics['change_points']+=1
+
+    def _check_stable_shift(self):
+        # Detect a persistent level change after a nearly constant regime.
+        # Compare recent quotes with an earlier robust median and dispersion.
+        h=self.opponent_history
+        if not self.ENABLE_CHANGE_DETECTION or len(h)<20 or self.step-self.last_change_step<40: return
+        p=np.log1p([r['price'] for r in h[-20:]])
+        base=np.median(p[:-4]); spread=np.median(np.abs(p[:-4]-base))
+        delta=p[-4:]-base
+        if spread<.05 and (np.all(delta>.25) or np.all(delta<-.25)) and np.ptp(p[-4:])<.10:
+            self._reset_regime(4)
+
+
+    def _strategic_price(self, prices, exact, chosen, options, q, x, w, t, s, o):
+        """Two-customer receding-horizon best response, with Bellman terminal value.
+
+        Simulate the three possible current sale outcomes and the rival's
+        next reaction. Choose the next quote against a distribution, never
+        with advance knowledge of the rival's actual next quote or buyer.
+        """
+        if (not self.ENABLE_STRATEGIC_LOOKAHEAD or self.competitive_V is None or t<2
+                or s<=0 or o<=0 or len(self.future)<12 or len(self.opponent_history)<16): return chosen
+        mf=self.strategy_weights.get('struct_follower',0.)+self.strategy_weights.get('follower',0.)
+        ma=self.strategy_weights.get('struct_adaptive',0.)+self.strategy_weights.get('reactive',0.)
+        if 'follower' not in self.structure or self.structure['follower'][1]<.25: mf=0.
+        if 'adaptive' not in self.structure or abs(self.structure['adaptive'][0][0]-self.structure['adaptive'][1][0])<.025: ma=0.
+        em=self.structure.get('ema')
+        mm=self.strategy_weights.get('struct_ema',0.) if em is not None and em[0]<len(self.EMA_SPECS) else 0.
+        mass=mf+ma+mm
+        if mass<.40 or np.ptp([r['price'] for r in self.opponent_history[-12:]])<1e-8: return chosen
+        shortlist=list(np.unique(np.r_[chosen,options]))
+        for i in np.argsort(exact)[-25:][::-1]:
+            if all(abs(prices[i]-v)>=1. for v in shortlist): shortlist.append(prices[i])
+            if len(shortlist)>=10: break
+        cand=np.asarray(shortlist,float)
+        if o<=2: cand=np.unique(np.r_[cand,prices[-1]])
+        z=self._quantile(x,w,(np.arange(6)+.5)/6)
+        cp=cand[:,None]; rz=z[None,:]; tie=cp==rz
+        own=self._q_at(q,cand)[:,None]*((cp<rz)+.5*tie)
+        opp=self._q_at(q,z)[None,:]*((cp>rz)+.5*tie)
+        none=np.maximum(0,1-own-opp)
+        P0=np.broadcast_to(cp,own.shape).ravel(); R0=np.broadcast_to(rz,own.shape).ravel(); K=len(P0)
+        terminal=self.competitive_V[t-2]; old=self.competitive_V[t-1]
+        contexts=[self.future[i] for i in np.linspace(0,len(self.future)-2,3,dtype=int)]
+        correction=np.zeros_like(own); levels=np.array([.17,.5,.83])
+        for ss,oo,outcome,prob in ((s-1,o,False,own),(s,o-1,True,opp),(s,o,False,none)):
+            if ss<=0 or oo<=0 or not np.any(prob>1e-9): continue
+            support=[]; weights=[]
+            if mf>0:
+                a,b,err,ew=self.structure['follower']; res=self._quantile(err,ew,levels)
+                support.append(np.clip(a+b*P0[:,None]+res,0,1000)); weights.extend([mf/3]*3)
+            if ma>0:
+                center,err,ew=self.structure['adaptive'][int(outcome)]; res=self._quantile(err,ew,levels)
+                support.append(np.clip(R0[:,None]*np.exp(center+res),0,1000)); weights.extend([ma/3]*3)
+            # If the learned rival averages OUR prices, the hypothetical
+            # current quote is the newest observation in its next average.
+            if mm>0:
+                j,offset,cap,err,ew=em; window,hl=self.EMA_SPECS[j]
+                prior=np.asarray(self.own_price_history[-(window-1):]); n=len(prior)
+                ewavg=self._normalize(.5**(np.arange(n+1)[::-1]/hl))
+                ema_next=np.maximum(0.,float(ewavg[:-1]@prior)+ewavg[-1]*P0-offset)
+                res=self._quantile(err,ew,levels)
+                weights.extend([mm/3]*3)
+            W=self._normalize(weights)
+            grid=np.broadcast_to(self.price_grid[::5],(K,len(self.price_grid[::5])))
+            cost=max(0.,float(terminal[ss,oo]-terminal[ss-1,oo])); benefit=max(0.,float(terminal[ss,oo-1]-terminal[ss,oo])); future=np.zeros(K)
+            for demand,raw,_ in contexts:
+                local=list(support)
+                if mm>0:
+                    center=ema_next
+                    if cap:
+                        rc=max(0.,float(self.V[t-2,oo]-self.V[t-2,oo-1])); ref=self._reference(raw,t-1,oo)
+                        center=np.where(center>rc,np.minimum(ref,center),ref)
+                    local.append(np.clip(center[:,None]+res,0,1000))
+                Z=np.concatenate(local,axis=1)
+                nxt=np.clip(np.concatenate([grid,Z,Z-.01],axis=1),0,500)
+                gt=Z[:,None,:]>nxt[:,:,None]; eq=Z[:,None,:]==nxt[:,:,None]
+                A=(gt+.5*eq)@W; lt=(~gt&~eq)+.5*eq
+                qn=self._q_at(demand,nxt); qz=self._q_at(demand,Z)
+                B=np.sum(lt*(qz*W)[:,None,:],axis=-1)
+                future+=(qn*A*(nxt-cost)+benefit*B).max(axis=1)/len(contexts)
+            # Subtract stationary continuation to avoid counting it twice.
+            delta=(terminal[ss,oo]+future-old[ss,oo]).reshape(prob.shape)
+            correction+=prob*np.clip(delta,-30.,30.)
+        adjusted=np.interp(cand,prices,exact)+.60*mass*correction.mean(axis=1)
+        best=int(np.argmax(adjusted)); base=int(np.argmin(abs(cand-chosen)))
+        self.diagnostics['lookahead_calls']+=1
+        if adjusted[best]>adjusted[base]+.35:
+            result=float(cand[best]); self.diagnostics['lookahead_changes']+=int(abs(result-chosen)>1e-9); return result
+        return chosen
+
+    def _forecast(self, f, static_price, reference, inverse_refs, ema, opp_cost):
         # Each expert predicts a distribution, not just a mean price.
         if not self.opponent_history:
             x = np.clip(np.array([40., .55*reference, .8*reference, reference,
                                  1.15*reference, static_price]), 0, 500)
             w = np.ones(len(x)) / len(x)
+            self.structure = {}
             return [(x, w)] * len(self.names)
 
         h = self.opponent_history
@@ -247,6 +469,8 @@ class Agent(object):
             experts.append((np.array([self.last_rival_price]),np.ones(1)))
         else:
             experts.append(experts[1])
+        if self.ENABLE_STRUCTURAL_MODELS or self.ENABLE_INVERSE_BELLMAN:
+            experts=self._structural_forecasts(experts,inverse_refs,ema,opp_cost)
         return experts
 
     def _mixture(self, experts):
@@ -256,6 +480,7 @@ class Agent(object):
         a = np.exp(-np.clip((scores-scores.min())/.065,0,40))
         a = .96*self._normalize(a)+.04/len(a)
         self.expert_weights = a
+        self.strategy_weights = dict(zip(self.names,map(float,a)))
         x = np.concatenate([e[0] for e in experts])
         w = self._normalize(np.concatenate([a[i]*e[1] for i,e in enumerate(experts)]))
         # If the rival posted exactly the same stocked quote five consecutive
@@ -325,10 +550,14 @@ class Agent(object):
                     self.losses[i]=.90*self.losses[i]+.10*loss
                     self.model_updates[i]+=1
                 self.diagnostics["forecast_updates"]+=1
+                if r.get("mix") is not None:
+                    self._detect_change(self._crps(*r["mix"],actual))
             self.opponent_history.append(dict(f=r["f"],m=r["m"],ref=r["ref"],
                 price=actual,step=r["step"],lag_own=r["lag_own"],
-                lag_rival=r["lag_rival"],lag_win=r["lag_win"]))
+                lag_rival=r["lag_rival"],lag_win=r["lag_win"],
+                inverse_refs=r["inverse_refs"],ema=r["ema"],opp_cost=r["opp_cost"]))
             self.opponent_history=self.opponent_history[-200:]
+            self._check_stable_shift()
             if self.ENABLE_POLICY_LEARNING and r["options"] is not None and np.isfinite(own) and own>=0:
                 self._learn_policy(r,own,rival,winner)
 
@@ -343,6 +572,9 @@ class Agent(object):
             self.cal_bias=float(np.clip(.997*self.cal_bias+.015*((winner>=0)-pred),-.25,.25))
             self.cal_count+=1
             self.diagnostics["calibration_updates"]+=1
+        if r["s"]>0 and np.isfinite(own) and own>=0:
+            self.own_price_history.append(own)
+            self.own_price_history=self.own_price_history[-200:]
         self.last_own_price=own if r["s"]>0 and np.isfinite(own) else np.nan
         self.last_rival_price=min(rival,1000.) if r["o"]>0 and np.isfinite(rival) else np.nan
         self.last_winner=winner
@@ -366,7 +598,11 @@ class Agent(object):
         beta=self._affine(ref[good],p[good],rec[good]) if good.sum()>=10 else 0.0
         # Weight the capacity models according to online forecast skill.
         a=self.expert_weights
-        mix=np.array([max(0.,1.-a[4]-a[5]),a[4],a[5]])
+        inv=self.strategy_weights.get("inverse_bellman",0.)
+        # Map inverse Bellman weight into the capacity component of the
+        # DP; the explicit rule is used below if it has been identified.
+        inv_rule=self.structure.get("inverse")
+        mix=np.array([max(0.,1.-a[4]-a[5]-inv),a[4],a[5]+inv])
         mix=self._normalize(mix)
         # Match the fixed-price detector in the current-round forecast.
         last=history[-5:]
@@ -425,6 +661,14 @@ class Agent(object):
             static=np.broadcast_to(base,(t,n,len(levels)))
             ratio=np.where(base[None,:,:]>500,base[None,:,:],base[None,:,:]*rref[:,:,None]/np.maximum(oldref[None,:,:],5))
             affine=np.where(base[None,:,:]>500,base[None,:,:],base[None,:,:]+beta*(rref[:,:,None]-oldref[None,:,:]))
+            if inv_rule is not None and inv>a[5]:
+                inv_alpha, inv_offset=inv_rule
+                inv_ref=coarse[np.argmax(raw_grid[None,:,:]*(coarse[None,None,:]-inv_alpha*oc[:,None,None]),axis=-1)]
+                # The dominant capacity model supplies its future-state center;
+                # retain empirical spread from paired observations.
+                residual=base-oldref
+                residual=residual-np.median(residual,axis=1,keepdims=True)
+                affine=np.where(base[None,:,:]>500,base[None,:,:],inv_ref[:,:,None]+inv_offset+residual[None,:,:])
             z=np.clip(np.concatenate([static,ratio,affine],axis=-1),0,1000).astype(np.float32)
             # Demand at the rival quote, interpolated on the $1 grid.
             k=np.minimum(np.floor(z).astype(int),500)
@@ -495,6 +739,7 @@ class Agent(object):
         static_price = float(self.price_grid[np.argmax(q*self.price_grid)])
         reference = self._reference(raw,t,o)
         f = self._context(buyer,static_price,reference,t,s,o)
+        inverse_refs,ema,opp_cost=self._rule_features(raw,t,o)
         self.future.append((q.copy(),raw.copy(),static_price))
         self.future=self.future[-40:]
 
@@ -511,6 +756,7 @@ class Agent(object):
         self.last_opponent_stocked=(o>0)
         r=dict(f=f,m=static_price,ref=reference,s=s,o=o,t=t,step=self.step,
                q=q,q0=q0,lag_own=self.last_own_price,lag_rival=self.last_rival_price,
+               inverse_refs=inverse_refs,ema=ema,opp_cost=opp_cost,
                lag_win=self.last_winner==self.opponent_number,experts=None,options=None)
         self.prev=r
 
@@ -519,9 +765,10 @@ class Agent(object):
             return 500.0 if s<=0 else bellman_price
 
         # Estimate probability of beating the rival using a forecast ensemble.
-        experts=self._forecast(f,static_price,reference)
+        experts=self._forecast(f,static_price,reference,inverse_refs,ema,opp_cost)
         x,w=self._mixture(experts)
         r["experts"]=experts
+        r["mix"]=(x,w)
         if s<=0:
             return 500.0
 
@@ -548,18 +795,29 @@ class Agent(object):
             ix=np.flatnonzero(row>=np.max(row)-1e-9)
             best=ix[np.argmin(np.abs(prices[ix]-bellman_price))]
             options.append(prices[best])
+        if self.ENABLE_EXPANDED_POLICIES:
+            # Inventory preservation and monopoly pricing join the original
+            # three aggressiveness policies. Counterfactual feedback is
+            # explicitly one-step, not an estimate of entire-game rewards.
+            preserve=core*win_probability+1.5*benefit*rival_sale
+            options.extend([prices[int(np.argmax(preserve))],bellman_price])
         options=np.asarray(options)
         bucket=0 if s/t<.4 else (1 if s/t<.85 else 2)
         arm=0
         # A small preference for the true expected-value rule limits switching
         # due to noisy estimated counterfactual rewards.
         if self.ENABLE_POLICY_LEARNING and self.policy_counts[bucket]>=20:
-            arm=int(np.argmax(self.policy_values[bucket]+np.array([.35,0.,0.])))
+            prior=np.zeros(self.n_policies); prior[0]=.35
+            if self.ENABLE_EXPANDED_POLICIES: prior[3:]=-.35
+            arm=int(np.argmax(self.policy_values[bucket]+prior))
         price=float(options[arm])
         if np.max(exact)<=1e-10:
             price=bellman_price
             options[arm]=price
             self.diagnostics["zero_score_fallbacks"]+=1
+        # Lookahead is a confidence-gated correction to the chosen policy.
+        # Do not credit its long-run effect to any one-step policy arm.
+        price=self._strategic_price(prices,exact,price,options,q,x,w,t,s,o)
         r.update(options=options,bucket=bucket,cost=cost,benefit=benefit)
         self.diagnostics["policy_counts"][arm]+=1
         return float(np.clip(price,0,500)) if np.isfinite(price) else bellman_price
